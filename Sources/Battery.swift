@@ -1,6 +1,35 @@
 import Foundation
 import IOKit
 
+/// The MacBook Neo nests charge counters in BatteryData and omits CellVoltage.
+struct BatteryCapacity {
+    let remainingWh: Double
+    let fullWh: Double
+    let designWh: Double
+    let healthPercent: Int
+
+    init(_ properties: [String: Any]) {
+        let data = properties["BatteryData"] as? [String: Any] ?? [:]
+        func value(_ key: String) -> Double? {
+            ((properties[key] as? NSNumber) ?? (data[key] as? NSNumber))?.doubleValue
+        }
+        let remaining = value("AppleRawCurrentCapacity") ?? value("RemainingCapacity") ?? 0
+        let full = value("NominalChargeCapacity") ?? value("AppleRawMaxCapacity")
+            ?? value("FullChargeCapacity") ?? 0
+        let design = value("DesignCapacity") ?? 0
+        // Use live pack voltage only to identify a single series group. Using it
+        // directly for Wh would make the capacity drift with state of charge.
+        let count = (data["CellVoltage"] as? [Any])?.count ?? 0
+        let voltage = value("Voltage") ?? 0
+        let groups = count > 0 ? count : ((2500...4600).contains(voltage) ? 1 : 3)
+        let whPerMAh = 3.86 * Double(groups) / 1000
+        remainingWh = remaining * whPerMAh
+        fullWh = full * whPerMAh
+        designWh = design * whPerMAh
+        healthPercent = design > 0 ? Int((full / design * 100).rounded()) : 0
+    }
+}
+
 /// A single reading from the AppleSmartBattery IOKit service.
 struct BatteryReading {
     let watts: Double          // >0 discharging, <0 charging
@@ -38,10 +67,7 @@ struct BatteryReading {
         let external = (p["ExternalConnected"] as? Bool) ?? false
         let avgTTE = int("AvgTimeToEmpty")
         let adapter = (p["AdapterDetails"] as? [String: Any])?["Watts"] as? NSNumber
-        let design = max(int("DesignCapacity"), 1)
-        // Apple's Li-ion cells are rated at ~3.86 V (e.g. 72.4 Wh ÷ 6249 mAh ÷ 3 cells).
-        let cells = ((p["BatteryData"] as? [String: Any])?["CellVoltage"] as? [Any])?.count ?? 3
-        let nominalVolts = 3.86 * Double(cells)
+        let capacity = BatteryCapacity(p)
         // One entry per USB-C port; "Watts" is in milliwatts.
         let portsOut = (p["PowerOutDetails"] as? [[String: Any]]) ?? []
         let accessoryMilliwatts = portsOut.compactMap { ($0["Watts"] as? NSNumber)?.doubleValue }.reduce(0, +)
@@ -56,17 +82,15 @@ struct BatteryReading {
             accessoryWatts: accessoryMilliwatts >= 500 ? accessoryMilliwatts / 1000 : 0,
             systemWatts: system,
             percent: int("CurrentCapacity"),
-            // Nominal (rated) voltage, not the present one, which swings ~11–13 V with charge
-            // state and would make capacities drift while charging.
-            remainingWh: Double(int("AppleRawCurrentCapacity")) * nominalVolts / 1000,
-            fullWh: Double(int("NominalChargeCapacity")) * nominalVolts / 1000,
-            designWh: Double(design) * nominalVolts / 1000,
+            remainingWh: capacity.remainingWh,
+            fullWh: capacity.fullWh,
+            designWh: capacity.designWh,
             minutesLeft: (!external && avgTTE > 0 && avgTTE < 65535) ? avgTTE : nil,
             externalConnected: external,
             isCharging: (p["IsCharging"] as? Bool) ?? false,
             adapterWatts: adapter?.intValue,
             // NominalChargeCapacity is what System Settings' "Maximum Capacity" is based on.
-            healthPercent: Int((Double(int("NominalChargeCapacity")) / Double(design) * 100).rounded()),
+            healthPercent: capacity.healthPercent,
             cycles: int("CycleCount"),
             tempC: Double(int("Temperature")) / 100
         )
